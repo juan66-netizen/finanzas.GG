@@ -2309,6 +2309,8 @@ function openRecSheet(rec, kind) {
     ${!isNew && r.confirm && r.active ? `<button class="btn block" id="s-pay">✅ ${r.type === 'ingreso' ? 'Registrar cobro' : 'Registrar pago'} de ${esc(monthLbl(nextChargeMonth(r)))}</button>` : ''}
     ${isNew ? '' : `<button class="btn block" id="s-adv">⏩ ${r.type === 'ingreso' ? 'Me pagaron antes o por adelantado' : 'Pagar por adelantado'}</button>
       <p class="hint" style="margin:6px 4px 0">${r.type === 'ingreso' ? '¿Te pagaron antes de la fecha o varios meses juntos? Regístralo aquí: no se contará dos veces y lo adelantado quedará apartado hasta su fecha.' : '¿Pagaste varios meses de una vez? Regístralo aquí y esos meses no se contarán dos veces.'}</p>`}
+    ${!isNew && r.type === 'ingreso' ? `<button class="btn block" id="s-extra">💰 Me pagaron un extra</button>
+      <p class="hint" style="margin:6px 4px 0">¿Un bono, horas extra o una prima además de lo de siempre? Regístralo aparte: no cambia lo que recibes cada mes.</p>` : ''}
     ${isNew ? '' : `<button class="btn danger block" id="s-del">Quitar ${sub ? 'suscripción' : 'este fijo'}</button>`}
   `, sh => {
     const amt = wireAmount(sh);
@@ -2443,8 +2445,61 @@ function openRecSheet(rec, kind) {
     if (resBtn) resBtn.onclick = () => openReserveSheet(null, { recId: rec.id });
     const payBtn = sh.querySelector('#s-pay');
     if (payBtn) payBtn.onclick = () => openPaySheet(state.recs.find(x => x.id === rec.id));
+    const extraBtn = sh.querySelector('#s-extra');
+    if (extraBtn) extraBtn.onclick = () => openExtraSheet(state.recs.find(x => x.id === rec.id));
   });
 }
+/* Extra sobre un ingreso fijo (bono, horas extra…): se registra como un ingreso aparte,
+   disponible desde ya. No cambia el monto del fijo ni se aparta con un cobro adelantado. */
+const extraField = () => `<button type="button" class="btn block" id="x-open" style="margin:0 0 12px">💰 Además me dieron un extra</button>
+  <div id="x-box" hidden>
+    <div class="field"><label for="x-amt">Extra recibido</label><input id="x-amt" class="inp" inputmode="decimal" autocomplete="off" placeholder="0" style="font-size:20px;font-weight:700"></div>
+    <div class="field"><label for="x-note">¿De qué es? (opcional)</label><input id="x-note" maxlength="80" placeholder="Ej: bono, horas extra, prima"></div>
+    <p class="hint">Se guarda como un ingreso aparte y cuenta como disponible desde ya.</p>
+  </div>`;
+function wireExtra(sh) {
+  const box = sh.querySelector('#x-box'), open = sh.querySelector('#x-open');
+  if (!box) return () => 0;
+  open.onclick = () => { box.hidden = false; open.hidden = true; sh.querySelector('#x-amt').focus(); };
+  // -1: escribió algo que no es un monto válido
+  return () => {
+    const raw = box.hidden ? '' : sh.querySelector('#x-amt').value.trim();
+    if (!raw) return 0;
+    const v = parseAmount(raw);
+    return v > 0 ? v : -1;
+  };
+}
+function addExtraTx(r, amount, acc, date, note) {
+  state.txs.push({ id: uid(), type: 'ingreso', amount, cat: r.cat, acc, date, note: note || `Extra ${r.note || r.cat}` });
+}
+function openExtraSheet(r) {
+  let acc = isAcc(r.acc) ? r.acc : defaultAcc();
+  openSheet(`
+    <div class="sheet-head"><button class="link" data-close>Cancelar</button><h3>Extra de ${esc(r.note || r.cat)}</h3><span style="width:70px"></span></div>
+    ${amountField('')}
+    <div class="field"><label>¿Dónde lo recibiste?</label>${accPicker('x-acc', acc)}</div>
+    <div class="field"><label for="x-date">¿Cuándo lo recibiste?</label><input type="date" id="x-date" value="${today()}"></div>
+    <div class="field"><label for="x-note">¿De qué es? (opcional)</label><input id="x-note" maxlength="80" placeholder="Ej: bono, horas extra, prima"></div>
+    <p class="hint">Se guarda como un ingreso aparte de tu ${esc(r.note || r.cat)}: no cambia lo que recibes cada mes y cuenta como disponible desde ya.</p>
+    <button class="btn primary block" id="x-save">Registrar extra</button>
+  `, sh => {
+    const amt = wireAmount(sh);
+    setTimeout(() => amt.focus(), 50);
+    sh.querySelector('#x-acc').onclick = e => {
+      const b = e.target.closest('[data-acc]'); if (!b) return;
+      acc = b.dataset.acc;
+      sh.querySelectorAll('#x-acc button').forEach(x => x.setAttribute('aria-pressed', x === b));
+    };
+    sh.querySelector('#x-save').onclick = () => {
+      const amount = parseAmount(amt.value);
+      if (!(amount > 0)) { amt.focus(); return toast('Escribe el monto del extra'); }
+      addExtraTx(r, amount, acc, sh.querySelector('#x-date').value || today(), sh.querySelector('#x-note').value.trim());
+      save(); closeSheet(); render();
+      toast('Extra registrado');
+    };
+  });
+}
+
 /* Confirmar el cobro/pago de un fijo (el más antiguo pendiente) con su fecha real.
    También permite saltar ese mes si no aplica. */
 function openPaySheet(r) {
@@ -2460,6 +2515,7 @@ function openPaySheet(r) {
       <span class="m"><b>${esc(r.note || r.cat)} · ${esc(monthLbl(ym))}</b><span>${inc ? 'Esperado' : 'Vencía'} el ${esc(shortDate(due))} (${when})</span></span>
     </div>
     ${amountField(r.amount)}
+    ${inc ? extraField() : ''}
     <div class="field"><label>${inc ? '¿Dónde lo recibiste?' : '¿Cómo pagaste?'}</label>
       ${accPicker('p-acc', acc)}
     </div>
@@ -2470,7 +2526,7 @@ function openPaySheet(r) {
     <button class="btn block" id="p-skip">${inc ? `En ${esc(monthLbl(ym))} no lo recibo` : `En ${esc(monthLbl(ym))} no se paga`}</button>
     <p class="hint" style="margin-top:8px">Saltar no registra nada: solo pasa al siguiente mes.</p>
   `, sh => {
-    const amt = wireAmount(sh);
+    const amt = wireAmount(sh), extra = wireExtra(sh);
     sh.querySelector('#p-acc').onclick = e => {
       const b = e.target.closest('[data-acc]'); if (!b) return;
       acc = b.dataset.acc;
@@ -2484,13 +2540,16 @@ function openPaySheet(r) {
     sh.querySelector('#p-save').onclick = () => {
       const amount = parseAmount(amt.value);
       if (!(amount > 0)) { amt.focus(); return toast('Escribe el monto'); }
+      const ex = extra();
+      if (ex < 0) { sh.querySelector('#x-amt').focus(); return toast('Revisa el monto del extra'); }
       const date = dateInp.value || today();
       const tx = { id: uid(), type: r.type, amount, cat: r.cat, acc, date, note: sh.querySelector('#p-note').value.trim(), rec: r.id, due };
       state.txs.push(tx);
+      if (ex) addExtraTx(r, ex, acc, date, sh.querySelector('#x-note').value.trim());
       rule().last = ym;
       const reserved = inc && early() && sh.querySelector('#p-res').checked ? reserveEarly(tx, r.note || r.cat, recEmoji(r), [due]) : 0;
       save(); closeSheet(); render();
-      toast(inc ? `Cobro registrado${reserved ? ` · apartado hasta el ${shortDate(due)}` : ''}` : 'Pago registrado');
+      toast(inc ? `Cobro registrado${ex ? ` + extra de ${money(ex)}` : ''}${reserved ? ` · apartado hasta el ${shortDate(due)}` : ''}` : 'Pago registrado');
     };
     sh.querySelector('#p-skip').onclick = () => {
       if (!confirm(`¿Saltar ${monthLbl(ym)}? No se registrará nada para ese mes.`)) return;
@@ -2535,6 +2594,7 @@ function openAdvanceSheet(r) {
     </div>
     <div class="field"><label>${inc ? 'Total recibido' : 'Total pagado'}</label></div>
     ${amountField(r.amount)}
+    ${inc ? extraField() : ''}
     <div class="field"><label>${inc ? '¿Dónde lo recibiste?' : '¿Cómo pagaste?'}</label>
       ${accPicker('a-acc', acc)}
     </div>
@@ -2550,7 +2610,7 @@ function openAdvanceSheet(r) {
       </div>` : ''}
     <button class="btn primary block" id="a-save">Registrar adelanto</button>
   `, sh => {
-    const amt = wireAmount(sh);
+    const amt = wireAmount(sh), extra = wireExtra(sh);
     let syncing = false;   // true mientras la app rellena el total sola
     amt.addEventListener('input', () => { if (!syncing) edited = true; });
     const update = () => {
@@ -2617,6 +2677,8 @@ function openAdvanceSheet(r) {
     sh.querySelector('#a-save').onclick = () => {
       const amount = parseAmount(amt.value);
       if (!(amount > 0)) { amt.focus(); return toast('Escribe el total'); }
+      const ex = extra();
+      if (ex < 0) { sh.querySelector('#x-amt').focus(); return toast('Revisa el monto del extra'); }
       const c = covered(), newLast = c[c.length - 1];
       const rule = state.recs.find(x => x.id === r.id);
       if (incl && absorb) state.txs = state.txs.filter(t => t.id !== absorb.id);   // reemplazado por el adelanto
@@ -2628,6 +2690,7 @@ function openAdvanceSheet(r) {
         rec: r.id, adv: { recId: r.id, prevLast, newLast, months: c },
       };
       state.txs.push(tx);
+      if (ex) addExtraTx(rule, ex, acc, tx.date, sh.querySelector('#x-note').value.trim());
       rule.last = newLast;   // los cobros automáticos siguen después del último mes cubierto
       let reserved = 0;
       if (resBox && resBox.checked) {
@@ -2640,7 +2703,7 @@ function openAdvanceSheet(r) {
         } else reserved = reserveEarly(tx, rule.note || rule.cat, recEmoji(rule), c.map(m => chargeDate(rule, m)));
       }
       save(); closeSheet(); render();
-      toast(`Adelanto registrado · ${n} ${unit(n)} cubiertos${reserved ? ` · ${money(reserved)} apartado` : ''}`);
+      toast(`Adelanto registrado · ${n} ${unit(n)} cubiertos${ex ? ` + extra de ${money(ex)}` : ''}${reserved ? ` · ${money(reserved)} apartado` : ''}`);
     };
   });
 }
