@@ -1795,6 +1795,7 @@ function renderTx() {
   const shortDate = d => new Date(d + 'T12:00').toLocaleDateString('es', { day: 'numeric', month: 'short' }).replace('.', '');
   const groups = new Map();
   for (const t of rows) { const k = groupKey(t); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(t); }
+  const fees = new Map(state.txs.filter(t => t.feeOf).map(t => [t.feeOf, t.amount]));
   let h = '';
   if (yearMode) {
     const tt = rows.reduce((s, t) => (t.type === 'ingreso' ? s.inc += t.amount : t.type === 'gasto' ? s.exp += t.amount : 0, s), { inc: 0, exp: 0 });
@@ -1811,9 +1812,10 @@ function renderTx() {
       if (t.type === 'transfer') {
         const f = accOf(t.from), to = accOf(t.to);
         const d = acc ? txDelta(t, acc) : 0;
+        const fee = txFilter === 'transfer' && fees.get(t.id);   // en «Todos» ya se ve como gasto aparte
         return `<button class="item" data-edit="${t.id}">
           <span class="ico">↔️</span>
-          <span class="main"><span class="t" style="display:block">${esc(t.note || (t.to === 'efectivo' ? 'Sacar efectivo' : t.from === 'efectivo' ? 'Ingresar efectivo' : 'Movimiento entre cuentas'))}</span><span class="s" style="display:block">${f.emoji} ${esc(f.name)} → ${to.emoji} ${esc(to.name)}${when}</span></span>
+          <span class="main"><span class="t" style="display:block">${esc(t.note || (t.to === 'efectivo' ? 'Sacar efectivo' : t.from === 'efectivo' ? 'Ingresar efectivo' : 'Movimiento entre cuentas'))}</span><span class="s" style="display:block">${f.emoji} ${esc(f.name)} → ${to.emoji} ${esc(to.name)}${when}</span>${fee ? `<span class="s" style="display:block">Comisión: ${esc(money(fee))}</span>` : ''}</span>
           <span class="amt ${d > 0 ? 'pos' : 'xfer'}">${d > 0 ? '+' : d < 0 ? '−' : ''}${esc(money(t.amount))}</span>
         </button>`;
       }
@@ -2063,6 +2065,22 @@ function catGrid(type, selected) {
     `<button type="button" data-cat="${esc(c.name)}" aria-pressed="${c.name === selected}"><span class="e">${esc(c.emoji)}</span>${esc(c.name)}</button>`).join('');
 }
 
+/* Comisión de una transferencia: es un gasto aparte (feeOf = id de la transferencia) que sale
+   de la cuenta de origen. Lo movido llega completo a la otra cuenta. */
+const feeTx = id => state.txs.find(x => x.feeOf === id);
+const feeCat = () => {
+  const g = state.cats.filter(c => c.type === 'gasto');
+  return (g.find(c => /^comisi/i.test(c.name)) || g.find(c => c.name === 'Otros gastos') || g[g.length - 1] || { name: 'Otros gastos' }).name;
+};
+// Crea, actualiza o quita (fee = 0) la comisión. Conserva la categoría y la nota si las cambiaste.
+function setFee(tr, fee) {
+  const x = feeTx(tr.id);
+  if (!fee) { if (x) state.txs = state.txs.filter(y => y !== x); return; }
+  if (x) return void Object.assign(x, { amount: fee, acc: tr.from, date: tr.date });
+  const id = `${tr.id}-fee`;
+  state.txs.push({ id: state.txs.some(y => y.id === id) ? uid() : id, type: 'gasto', amount: fee, cat: feeCat(), acc: tr.from, date: tr.date, note: 'Comisión de transferencia', feeOf: tr.id });
+}
+
 /* Movimiento: nuevo / editar */
 let lastType = 'gasto';
 function openTxSheet(tx, preset = {}) {
@@ -2083,6 +2101,7 @@ function openTxSheet(tx, preset = {}) {
       t.to = hasCash() && t.from !== 'efectivo' ? 'efectivo' : otherAcc(t.from);
     }
   }
+  const oldFee = isNew ? null : feeTx(tx.id);
   const firstCat = type => (state.cats.find(c => c.type === type) || {}).name || '';
   if (!t.cat && t.type !== 'transfer') t.cat = firstCat(t.type);
   // Ingreso de un fijo que llegó antes de su fecha: lo apartado, o la opción de apartarlo
@@ -2113,12 +2132,14 @@ function openTxSheet(tx, preset = {}) {
       <div class="field"><label>Desde</label><div id="s-from-box"></div></div>
       <div style="text-align:center;margin:-6px 0 2px"><button type="button" class="swap" id="s-swap" aria-label="Invertir dirección">⇅</button></div>
       <div class="field"><label>Hacia</label><div id="s-to-box"></div></div>
-      <p class="hint">Mover dinero entre tus cuentas no cuenta como gasto ni como ingreso: solo cambia dónde está.</p>
+      <div class="field"><label for="s-fee">Comisión que te cobraron (opcional)</label><input id="s-fee" class="inp" inputmode="decimal" autocomplete="off" placeholder="Ej: ${zeroDec() ? '3000' : '2,99'}" value="${oldFee ? esc(amtStr(oldFee.amount)) : ''}"></div>
+      <p class="hint" id="s-fee-info"></p>
     </div>
     <div class="field"><label for="s-note">Nota</label><input id="s-note" maxlength="80" value="${esc(t.note || '')}"></div>
     <div class="field"><label for="s-date" style="display:flex;justify-content:space-between;align-items:center">Fecha${isNew ? '' : `<button type="button" class="link" id="s-today" style="font-size:13px;padding:0;min-height:0">Fue hoy</button>`}</label><input type="date" id="s-date" value="${t.date}"></div>
     ${isNew ? `<label class="switch-row" id="s-rec-row"><span>Repetir cada mes<small>Se registrará solo el mismo día cada mes</small></span><input type="checkbox" class="switch" id="s-rec"></label>`
             : t.adv ? `<p class="hint">⏩ Adelanto de ${t.adv.months.length} ${t.adv.months.length === 1 ? 'cobro' : 'cobros'} (${esc(t.adv.months.map(monthLbl).join(', '))}). Si lo eliminas, esos meses volverán a registrarse solos.</p>`
+            : t.feeOf ? `<p class="hint">↔ Comisión de una transferencia entre tus cuentas. Si eliminas la transferencia, también se elimina.</p>`
             : t.due ? `<p class="hint">✅ ${t.type === 'ingreso' ? 'Cobro' : 'Pago'} de un fijo confirmado por ti (vencía el ${esc(shortDate(t.due))}).</p>`
             : t.rec && t.type !== 'transfer' ? `<p class="hint">↻ Registrado automáticamente en su fecha. Si en realidad ${t.type === 'ingreso' ? 'llegó' : 'lo pagaste'} otro día, cambia la fecha. Editarlo aquí solo cambia este mes.</p>` : ''}
     ${resLeft ? `<p class="hint">🔒 ${esc(money(resLeft))} de este movimiento está apartado. Lo ves en Inicio, en «Dinero apartado».</p>` : ''}
@@ -2149,7 +2170,18 @@ function openTxSheet(tx, preset = {}) {
       if (same) same.disabled = true;   // no se puede mover a la misma cuenta
       sh.querySelectorAll('#s-xpre button').forEach(b => b.setAttribute('aria-pressed',
         b.dataset.xpre === 'to-cash' ? t.to === 'efectivo' : t.from === 'efectivo'));
+      feeInfo();
     };
+    // Comisión: 0 si está vacía, NaN si no es un monto válido
+    const readFee = () => { const v = $s('#s-fee').value.trim(); if (!v) return 0; const n = parseAmount(v); return n >= 0 ? n : NaN; };
+    function feeInfo() {
+      const v = parseAmount(amt.value), fee = readFee();
+      $s('#s-fee-info').textContent = v > 0 && fee > 0
+        ? `Salen ${money(v + fee)} de ${accOf(t.from).name} y llegan ${money(v)} a ${accOf(t.to).name}. La comisión cuenta como gasto (${oldFee ? oldFee.cat : feeCat()}).`
+        : 'Mover dinero entre tus cuentas no cuenta como gasto ni como ingreso: solo cambia dónde está. La comisión, si la hay, sí es un gasto.';
+    }
+    $s('#s-fee').addEventListener('input', feeInfo);
+    amt.addEventListener('input', feeInfo);
     sync();
 
     $s('#s-type').onclick = e => {
@@ -2194,14 +2226,18 @@ function openTxSheet(tx, preset = {}) {
       const note = $s('#s-note').value.trim();
       if (t.type === 'transfer') {
         if (t.from === t.to || !isAcc(t.from) || !isAcc(t.to)) return toast('Elige dos cuentas distintas');
+        const fee = readFee();
+        if (Number.isNaN(fee)) { $s('#s-fee').focus(); return toast('Revisa el monto de la comisión'); }
         const data = { type: 'transfer', amount, from: t.from, to: t.to, date, note };
-        if (isNew) state.txs.push({ id: uid(), ...data });
+        let x;
+        if (isNew) state.txs.push(x = { id: uid(), ...data });
         else {
-          const x = state.txs.find(x => x.id === tx.id);
+          x = state.txs.find(x => x.id === tx.id);
           Object.assign(x, data);
-          delete x.cat; delete x.acc; delete x.rec;
+          delete x.cat; delete x.acc; delete x.rec; delete x.feeOf;
         }
-        toast(isNew ? (t.to === 'efectivo' ? 'Retiro de efectivo registrado' : t.from === 'efectivo' ? 'Ingreso de efectivo registrado' : 'Movimiento entre cuentas registrado') : 'Cambios guardados');
+        setFee(x, fee);
+        toast(!isNew ? 'Cambios guardados' : fee ? `Movido · comisión de ${money(fee)}` : t.to === 'efectivo' ? 'Retiro de efectivo registrado' : t.from === 'efectivo' ? 'Ingreso de efectivo registrado' : 'Movimiento entre cuentas registrado');
       } else {
         if (!t.cat) return toast('Elige una categoría');
         const data = { type: t.type, amount, cat: t.cat, date, note, acc: t.acc };
@@ -2220,6 +2256,9 @@ function openTxSheet(tx, preset = {}) {
           const x = state.txs.find(x => x.id === tx.id);
           Object.assign(x, data);
           delete x.from; delete x.to;
+          if (x.type !== 'gasto') delete x.feeOf;
+          // Dejó de ser una transferencia: su comisión queda como un gasto normal
+          const f = feeTx(tx.id); if (f) delete f.feeOf;
           toast('Cambios guardados');
         }
       }
@@ -2250,10 +2289,11 @@ function openTxSheet(tx, preset = {}) {
         return;
       }
       const res = state.reserves.filter(rv => rv.txId === tx.id);
-      state.txs = state.txs.filter(x => x.id !== tx.id);
+      const fee = old.type === 'transfer' ? feeTx(tx.id) : null;   // la comisión se va con la transferencia
+      state.txs = state.txs.filter(x => x.id !== tx.id && x !== fee);
       dropRes();
       save(); closeSheet(); render();
-      toast('Movimiento eliminado', () => { state.txs.push(old); state.reserves.push(...res); save(); render(); });
+      toast(fee ? 'Transferencia y comisión eliminadas' : 'Movimiento eliminado', () => { state.txs.push(old, ...(fee ? [fee] : [])); state.reserves.push(...res); save(); render(); });
     };
   });
 }
