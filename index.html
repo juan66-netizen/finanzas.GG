@@ -1167,14 +1167,37 @@ const sumAmt = list => list.reduce((s, x) => s + x.amount, 0);
 /* Disponible para gastar: lo que hay en tus cuentas menos lo apartado y lo ahorrado en metas */
 // g.extra: parte de la meta que no salió de tu disponible (p. ej. rendimientos del bolsillo del banco)
 const goalExtra = g => Math.min(Math.max(0, +g.extra || 0), Math.max(0, +g.saved || 0));
-const goalsSaved = () => state.goalsInAvail ? state.goals.reduce((s, g) => s + Math.max(0, (+g.saved || 0) - goalExtra(g)), 0) : 0;
+const cents = n => Math.round(n * 100) / 100;
+const goalOwn = g => cents(Math.max(0, (+g.saved || 0) - goalExtra(g)));
+// En qué cuentas está el dinero de una meta: g.by = { idCuenta: monto }. Nunca suma más de lo
+// ahorrado (p. ej. si se retiró desde una versión anterior). Con una sola cuenta, todo está ahí.
+function goalBy(g) {
+  let left = goalOwn(g);
+  if (accAll().length === 1) return left ? { [accAll()[0].id]: left } : {};
+  const out = {};
+  for (const a of accAll()) {
+    const v = cents(Math.min(left, Math.max(0, +(g.by || {})[a.id] || 0)));
+    if (v > 0) { out[a.id] = v; left = cents(left - v); }
+  }
+  return out;
+}
+const goalLoose = g => cents(goalOwn(g) - Object.values(goalBy(g)).reduce((s, v) => s + v, 0));   // aún sin cuenta indicada
+const goalsIn = acc => state.goalsInAvail ? cents(state.goals.reduce((s, g) => s + (goalBy(g)[acc] || 0), 0)) : 0;
+const goalsLoose = () => state.goalsInAvail ? cents(state.goals.reduce((s, g) => s + goalLoose(g), 0)) : 0;
+// Una cuenta sin saldo inicial no suma al total, así que lo apartado o ahorrado en ella tampoco se resta
+const inTotal = acc => !isAcc(acc) || !state.opening || acc in state.opening.amounts;
+const goalsSaved = () => cents(goalsLoose() + accAll().filter(a => inTotal(a.id)).reduce((s, a) => s + goalsIn(a.id), 0));
+const reservedTotal = () => state.reserves.filter(r => inTotal(resAcc(r))).reduce((s, r) => s + reserveLeft(r), 0);
+// Cuentas que usas pero no tienen saldo inicial: su dinero falta en el total
+const missingAccs = () => !state.opening ? [] : accList().filter(a => !inTotal(a.id) && (goalsIn(a.id) || reservedIn(a.id) ||
+  state.txs.some(t => t.date >= state.opening.date && (t.acc === a.id || t.from === a.id || t.to === a.id))));
 const openingPrompt = txt => `<button class="avail" data-opening><span class="top"><span>🏦 ${txt}</span><b style="color:var(--link)">›</b></span></button>`;
 // Caja con el dinero de tus cuentas el día `ref` (tocarla abre los saldos iniciales).
 // Hoy descuenta lo apartado y lo ahorrado en metas. head: incluir la fila con el total.
 function availBox(ref, head) {
   const now = today(), b = balanceAt(ref);
   if (b === null) return '';
-  const reserved = ref === now ? reservedIn() : 0, goals = ref === now ? goalsSaved() : 0, free = b - reserved - goals;
+  const reserved = ref === now ? reservedTotal() : 0, goals = ref === now ? goalsSaved() : 0, free = b - reserved - goals;
   const split = accAll().filter(a => balanceAt(ref, a.id) !== null && (!a.archived || balanceAt(ref, a.id)))
     .map(a => { const v = balanceAt(ref, a.id); return `<span>${a.emoji} ${esc(a.name)} <b class="num ${v < 0 ? 'neg' : ''}">${esc(money(v))}</b></span>`; }).join('');
   const row = (label, v, neg) => `<span class="top sub"><span>${label}</span><b class="num ${neg ? 'neg' : ''}">${v}</b></span>`;
@@ -1184,12 +1207,13 @@ function availBox(ref, head) {
     ${!head || reserved || goals ? row('🏦 En tus cuentas', esc(money(b)), b < 0) : ''}
     ${reserved ? row('🔒 Apartado', '−' + esc(money(reserved))) : ''}
     ${goals ? row('🎯 En metas', '−' + esc(money(goals))) : ''}
-    <span class="accs">${split}</span></button>`;
+    <span class="accs">${split}</span>
+    ${ref === now && missingAccs().length ? `<span style="font-size:13px;color:var(--warning)">⚠ Sin saldo inicial: ${missingAccs().map(a => `${a.emoji} ${esc(a.name)}`).join(', ')}. Su dinero no se está sumando. Toca aquí para ponerlo.</span>` : ''}</button>`;
 }
 function wDisponible() {
   const now = today(), b = state.opening ? balanceAt(now) : null;
   if (b === null) return `<div class="card hero"><div class="label">Disponible para gastar</div>${openingPrompt('Indica cuánto tienes en tus cuentas para ver cuánto puedes gastar')}</div>`;
-  const free = b - reservedIn() - goalsSaved();
+  const free = b - reservedTotal() - goalsSaved();
   return `<div class="card hero">
     <div class="label">Disponible para gastar hoy</div>
     <div class="big num ${free < 0 ? 'neg' : ''}">${esc(money(free))}</div>
@@ -1240,7 +1264,7 @@ function wCuentas({ yearMode }) {
   const many = accs.length > 2;
   const tiles = accs.map(a => {
     const p = per[a.id], bal = balanceAt(ref, a.id);
-    const res = ref === now ? reservedIn(a.id) : 0;
+    const res = ref === now ? reservedIn(a.id) : 0, met = ref === now ? goalsIn(a.id) : 0, libre = cents((bal || 0) - res - met);
     const other = many ? 'otras cuentas' : accOf(otherAcc(a.id)).name.toLowerCase();
     const moves = [
       p.exp ? `−${esc(money(p.exp))} en gastos` : '',
@@ -1251,7 +1275,9 @@ function wCuentas({ yearMode }) {
     return `<button class="acc-tile" data-acc-edit="${esc(a.id)}">
       <div class="h"><i class="dot" style="background:${accColor(a)}"></i>${a.emoji} ${esc(a.name)}</div>
       ${bal === null ? `<div class="bal muted" style="font-size:14px;font-weight:600">Sin saldo inicial</div>` : `<div class="bal ${bal < 0 ? 'neg' : ''}">${esc(money(bal))}</div>`}
-      ${res ? `<div class="mv" style="color:var(--text-2)">🔒 ${esc(money(res))} apartado · libre ${esc(money((bal || 0) - res))}</div>` : ''}
+      ${res ? `<div class="mv" style="color:var(--text-2)">🔒 −${esc(money(res))} apartado</div>` : ''}
+      ${met ? `<div class="mv" style="color:var(--text-2)">🎯 −${esc(money(met))} en metas</div>` : ''}
+      ${(res || met) && bal !== null ? `<div class="mv" style="font-size:14px;font-weight:700;color:var(${libre < 0 ? '--bad-text' : '--text'})">Libre ${esc(money(libre))}</div>` : ''}
       <div class="mv">${moves.length ? moves.join('<br>') : `Sin movimientos ${yearMode ? 'este año' : 'este mes'}`}</div>
     </button>`;
   }).join('');
@@ -1273,7 +1299,9 @@ function wCuentas({ yearMode }) {
     ? btn('data-xfer="to-cash"', '🏧 Sacar efectivo') + btn('data-xfer="from-cash"', '🏦 Ingresar efectivo')
     : btn('data-xfer="any"', '↔ Mover entre cuentas')}</div>`;
   const hint = state.opening ? '' : `<div class="muted" style="font-size:12px;margin-top:10px">Indica cuánto tienes en cada una en <button class="link" data-opening style="font-size:12px;padding:0;min-height:0">saldos iniciales</button> para ver tus saldos.</div>`;
-  return card('Tus cuentas', `<div class="acc-tiles">${tiles}</div>${split}${actions}${hint}`,
+  const loose = ref === now && accAll().length > 1 ? goalsLoose() : 0;
+  const ask = loose ? `<button class="opening-row" data-goto="goals" style="margin:12px 0 0"><span class="e">🎯</span><span class="m"><b>${esc(money(loose))} de tus metas sin cuenta</b><span>Indica en qué cuenta está para descontarlo de ahí</span></span><span class="go">Indicar ›</span></button>` : '';
+  return card('Tus cuentas', `<div class="acc-tiles">${tiles}</div>${ask}${split}${actions}${hint}`,
     `<button class="link" data-acc-edit="new">+ Cuenta</button>`);
 }
 
@@ -1897,6 +1925,14 @@ function goalBar(g) {
     ${goalExtra(g) ? `<div class="meta" style="margin-top:2px"><span>✨ ${esc(money(goalExtra(g)))} son extra · no se restan de tu disponible</span></div>` : ''}
   </div>`;
 }
+// En qué cuentas está el dinero de la meta (solo si hay varias cuentas)
+function goalWhere(g) {
+  if (accAll().length < 2 || !state.goalsInAvail || !goalOwn(g)) return '';
+  const by = goalBy(g), loose = goalLoose(g);
+  const parts = Object.entries(by).map(([id, v]) => `${accOf(id).emoji} ${esc(accOf(id).name)} <b class="num">${esc(money(v))}</b>`);
+  if (loose) parts.push(`<span style="color:var(--warning)">⚠ ${esc(money(loose))} sin cuenta</span>`);
+  return `<button class="opening-row" data-goal-acc="${esc(g.id)}" style="margin:12px 0 0"><span class="m"><span>Está en</span><span style="font-size:14px;color:var(--text)">${parts.map(p => `<span style="display:block;font-size:14px;color:inherit">${p}</span>`).join("")}</span></span><span class="go">${loose ? 'Indicar' : 'Cambiar'} ›</span></button>`;
+}
 function renderGoals() {
   let h = '';
   if (!state.goals.length) {
@@ -1908,7 +1944,7 @@ function renderGoals() {
     const saved = state.goals.reduce((s, g) => s + g.saved, 0), target = state.goals.reduce((s, g) => s + g.target, 0);
     h += `<div class="card hero"><div class="label">Ahorrado en metas</div><div class="big num" style="margin-bottom:4px">${esc(money(saved))}</div><div class="muted">de ${esc(money(target))} en ${state.goals.length} ${state.goals.length === 1 ? 'meta' : 'metas'}</div>
       <label class="switch-row" style="margin:12px 0 0"><span>Descontarlo de tu disponible<small>Déjalo activado si ese dinero está en tus cuentas de la app: así Inicio no lo cuenta como dinero para gastar.</small></span><input type="checkbox" class="switch" id="goals-avail" ${state.goalsInAvail ? 'checked' : ''}></label></div>`;
-    h += state.goals.map(g => `<div class="card">${goalBar(g)}
+    h += state.goals.map(g => `<div class="card">${goalBar(g)}${goalWhere(g)}
       <div style="display:flex;gap:8px;margin-top:12px">
         <button class="btn primary" style="flex:1;min-height:42px" data-contrib="${g.id}">+ Aportar</button>
         <button class="btn" style="flex:1;min-height:42px" data-withdraw="${g.id}">− Retirar</button>
@@ -1919,7 +1955,7 @@ function renderGoals() {
   const fg = $('first-goal'); if (fg) fg.onclick = () => openGoalSheet();
   const ga = $('goals-avail');
   if (ga) ga.onchange = () => {
-    state.goalsInAvail = ga.checked; save();
+    state.goalsInAvail = ga.checked; save(); render();
     toast(ga.checked ? 'Lo de tus metas ya no cuenta como disponible' : 'Lo de tus metas vuelve a contar como disponible');
   };
 }
@@ -2807,28 +2843,111 @@ function openGoalSheet(goal) {
   });
 }
 function openContribSheet(goal, sign) {
+  const pick = accAll().length > 1 && state.goalsInAvail;
+  const by0 = goalBy(goal), top = Object.keys(by0).sort((x, y) => by0[y] - by0[x])[0];
+  let acc = top || defaultAcc();
   openSheet(`
     <div class="sheet-head"><button class="link" data-close>Cancelar</button><h3>${sign > 0 ? 'Aportar a' : 'Retirar de'} ${esc(goal.emoji)} ${esc(goal.name)}</h3><span style="width:70px"></span></div>
     ${amountField('')}
     <p class="hint" style="text-align:center">Llevas ${esc(money(goal.saved))} de ${esc(money(goal.target))}</p>
     ${sign > 0 ? `<label class="switch-row"><span>✨ Dinero extra<small>Rendimientos, intereses o un regalo que no salió de tu disponible. Suma a la meta sin restarse de lo que puedes gastar.</small></span><input type="checkbox" class="switch" id="c-extra"></label>` : ''}
+    ${pick ? `<div id="c-acc-box"><div class="field" style="margin-bottom:6px"><label>${sign > 0 ? '¿En qué cuenta está ese dinero?' : '¿De qué cuenta lo retiras?'}</label>${accPicker('c-acc', acc)}</div><p class="hint" id="c-info"></p></div>` : ''}
     <button class="btn primary block" id="c-save">${sign > 0 ? 'Aportar' : 'Retirar'}</button>
   `, sh => {
-    const amt = wireAmount(sh);
+    const amt = wireAmount(sh), xBox = sh.querySelector('#c-extra');
+    const live = () => state.goals.find(x => x.id === goal.id);
+    // Lo que se puede retirar por una cuenta: lo suyo, lo que no tiene cuenta indicada y lo extra
+    const canTake = g => cents((goalBy(g)[acc] || 0) + goalLoose(g) + goalExtra(g));
+    const info = () => {
+      if (!pick) return;
+      sh.querySelector('#c-acc-box').hidden = !!(xBox && xBox.checked);   // lo extra no sale de ninguna cuenta
+      const v = parseAmount(amt.value) || 0, g = live(), bal = balanceAt(today(), acc), name = accOf(acc).name;
+      const free = bal === null ? null : cents(bal - reservedIn(acc) - goalsIn(acc) - (sign > 0 ? v : 0));
+      const el = sh.querySelector('#c-info');
+      el.textContent = sign < 0 ? `Por ${name} puedes retirar hasta ${money(canTake(g))} de esta meta.`
+        : free === null ? `${name} no tiene saldo inicial: ponlo para que tus cuentas cuadren.`
+        : v ? `En ${name} te quedarán libres ${money(free)}.` : `En ${name} tienes libres ${money(free)}.`;
+      el.style.color = sign > 0 && free !== null && free < 0 ? 'var(--bad-text)' : '';
+    };
+    amt.addEventListener('input', info);
+    if (xBox) xBox.onchange = info;
+    if (pick) sh.querySelector('#c-acc').onclick = e => {
+      const b = e.target.closest('[data-acc]'); if (!b) return;
+      acc = b.dataset.acc;
+      sh.querySelectorAll('#c-acc button').forEach(x => x.setAttribute('aria-pressed', x === b));
+      info();
+    };
+    info();
     setTimeout(() => amt.focus(), 50);
     sh.querySelector('#c-save').onclick = () => {
       let v = parseAmount(amt.value);
       if (!(v > 0)) return toast('Escribe un monto');
-      const g = state.goals.find(x => x.id === goal.id);
-      const extra = sign > 0 && sh.querySelector('#c-extra').checked;
+      const g = live(), extra = sign > 0 && xBox.checked;
+      if (sign < 0 && pick && v > canTake(g)) return toast(`Por ${accOf(acc).name} solo hay ${money(canTake(g))}`);
       if (sign < 0) v = Math.min(v, g.saved);
-      const ex = goalExtra(g);
-      g.saved = Math.max(0, g.saved + sign * v);
-      // Al aportar extra sube la parte extra; al retirar se usa primero lo que salió de tu disponible
-      g.extra = extra ? ex + v : Math.min(ex, g.saved);
-      (g.history = g.history || []).push({ date: today(), amount: sign * v, ...(extra ? { extra: true } : {}) });
+      const ex = goalExtra(g), by = goalBy(g), loose = goalLoose(g);
+      if (sign > 0 && !extra && state.goalsInAvail) by[acc] = cents((by[acc] || 0) + v);
+      // Al retirar: primero lo de esa cuenta, luego lo que no tenía cuenta y por último lo extra
+      let exLeft = ex;
+      if (sign < 0) {
+        const own = Math.min(v, by[acc] || 0);
+        by[acc] = cents((by[acc] || 0) - own);
+        if (pick) exLeft = cents(ex - Math.max(0, v - own - loose));
+      }
+      g.saved = cents(Math.max(0, g.saved + sign * v));
+      g.extra = extra ? cents(ex + v) : Math.min(exLeft, g.saved);
+      g.by = Object.fromEntries(Object.entries(by).filter(([, x]) => x > 0));
+      (g.history = g.history || []).push({ date: today(), amount: sign * v, ...(extra ? { extra: true } : pick ? { acc } : {}) });
       save(); closeSheet(); render();
       toast(g.saved >= g.target ? '🎉 ¡Meta cumplida!' : extra ? 'Extra registrado · tu disponible no cambia' : sign > 0 ? 'Aporte registrado' : 'Retiro registrado');
+    };
+  });
+}
+
+/* Repartir entre tus cuentas lo ahorrado en una meta (no cambia cuánto llevas) */
+function openGoalAccSheet(goal) {
+  const own = goalOwn(goal), by = goalBy(goal);
+  const accs = accAll().filter(a => !a.archived || by[a.id]);
+  const after = /^\d/.test(money(1)), sym = `<span class="cur">${esc(curSymbol())}</span>`;
+  openSheet(`
+    <div class="sheet-head"><button class="link" data-close>Cancelar</button><h3>¿En qué cuenta está?</h3><span style="width:70px"></span></div>
+    <p class="hint" style="margin:0 4px 12px">${esc(goal.emoji)} <b>${esc(goal.name)}</b>: tienes ${esc(money(own))} ahorrados${goalExtra(goal) ? ' (sin contar lo extra)' : ''}. Escribe cuánto está en cada cuenta y se descontará de ahí. No cambia lo que llevas ahorrado.</p>
+    ${accs.map(a => { const bal = balanceAt(today(), a.id); return `<div class="o-acc" style="flex-wrap:wrap">
+      <span class="h">${a.emoji} ${esc(a.name)}<small class="muted" style="display:block;font-weight:500;font-size:12px">${bal === null ? 'Sin saldo inicial' : `Saldo ${esc(money(bal))}`}</small></span>
+      <span class="o-in"><button type="button" class="chip" data-all="${esc(a.id)}" style="min-height:36px;padding:4px 12px">Todo</button>${after ? '' : sym}<input class="inp" style="width:104px" inputmode="decimal" autocomplete="off" data-gacc="${esc(a.id)}" placeholder="0" value="${by[a.id] ? esc(amtStr(by[a.id])) : ''}" aria-label="Ahorrado en ${esc(a.name)}">${after ? sym : ''}</span>
+    </div>`; }).join('')}
+    <p class="hint" id="ga-left" style="text-align:center;font-weight:600"></p>
+    <button class="btn primary block" id="ga-save">Guardar</button>
+  `, sh => {
+    const inputs = [...sh.querySelectorAll('[data-gacc]')];
+    const read = () => {
+      const out = {};
+      for (const i of inputs) {
+        const raw = i.value.trim(); if (!raw) continue;
+        const v = parseAmount(raw); if (!(v >= 0)) return null;
+        if (v) out[i.dataset.gacc] = v;
+      }
+      return out;
+    };
+    const left = r => cents(own - Object.values(r).reduce((s, v) => s + v, 0));
+    const info = () => {
+      const r = read(), l = r && left(r), el = sh.querySelector('#ga-left');
+      el.textContent = !r ? 'Revisa los montos.' : l > 0 ? `Falta ubicar ${money(l)}` : l < 0 ? `Te pasas por ${money(-l)}` : '✓ Todo ubicado';
+      el.style.color = r && l === 0 ? 'var(--good-text)' : !r || l < 0 ? 'var(--bad-text)' : 'var(--warning)';
+    };
+    inputs.forEach(i => i.addEventListener('input', info));
+    sh.querySelectorAll('[data-all]').forEach(b => b.onclick = () => {
+      inputs.forEach(i => { i.value = i.dataset.gacc === b.dataset.all ? amtStr(own) : ''; });
+      info();
+    });
+    info();
+    sh.querySelector('#ga-save').onclick = () => {
+      const r = read();
+      if (!r) return toast('Revisa los montos');
+      if (left(r) < 0) return toast(`Solo tienes ${money(own)} en esta meta`);
+      state.goals.find(x => x.id === goal.id).by = r;
+      save(); closeSheet(); render();
+      toast('Listo: se descuenta de esa cuenta');
     };
   });
 }
@@ -2941,7 +3060,7 @@ const ACC_EMOJIS = ['🏦', '💳', '💵', '📱', '🐷', '💶', '🏧', '�
 function openAccountSheet(acc) {
   const isNew = !acc;
   const a = acc ? { ...acc } : { name: '', emoji: '🏦' };
-  const used = !isNew && (state.txs.some(t => t.acc === a.id || t.from === a.id || t.to === a.id) || state.recs.some(r => r.acc === a.id) || state.reserves.some(r => r.acc === a.id));
+  const used = !isNew && (state.txs.some(t => t.acc === a.id || t.from === a.id || t.to === a.id) || state.recs.some(r => r.acc === a.id) || state.reserves.some(r => r.acc === a.id) || state.goals.some(g => goalBy(g)[a.id]));
   const activeCount = accList().length;
   const bal = isNew ? null : balanceAt(today(), a.id);
   openSheet(`
@@ -2955,6 +3074,7 @@ function openAccountSheet(acc) {
     : `<div class="card" style="background:var(--surface-2);margin:0 0 12px;padding:12px 14px">
         <div class="w-row" style="margin:0"><span>Saldo hoy</span><b>${bal === null ? 'Sin saldo inicial' : esc(money(bal))}</b></div>
         ${reservedIn(a.id) ? `<div class="w-row" style="margin:4px 0 0"><span>🔒 Apartado</span><b>${esc(money(reservedIn(a.id)))}</b></div>` : ''}
+        ${goalsIn(a.id) ? `<div class="w-row" style="margin:4px 0 0"><span>🎯 En metas</span><b>${esc(money(goalsIn(a.id)))}</b></div>` : ''}
         <button class="link" id="ac-open" style="font-size:14px;padding:6px 0 0;min-height:0">Cambiar saldo inicial ›</button>
       </div>`}
     <button class="btn primary block" id="ac-save">${isNew ? 'Crear cuenta' : 'Guardar'}</button>
@@ -3407,7 +3527,7 @@ $('tx-acc').onclick = e => { const b = e.target.closest('[data-a]'); if (b) { tx
 $('search').addEventListener('input', () => renderTx());
 
 document.querySelector('main').addEventListener('click', e => {
-  const el = e.target.closest('[data-edit],[data-rec],[data-delrec],[data-newrec],[data-goal],[data-contrib],[data-withdraw],[data-goto],[data-delcat],[data-month],[data-customize],[data-opening],[data-xfer],[data-pay],[data-acc-edit],[data-reserve],button[id]');
+  const el = e.target.closest('[data-edit],[data-rec],[data-delrec],[data-newrec],[data-goal],[data-goal-acc],[data-contrib],[data-withdraw],[data-goto],[data-delcat],[data-month],[data-customize],[data-opening],[data-xfer],[data-pay],[data-acc-edit],[data-reserve],button[id]');
   if (!el) return;
   const d = el.dataset;
   if (d.accEdit) return openAccountSheet(d.accEdit === 'new' ? null : accOf(d.accEdit));
@@ -3430,6 +3550,7 @@ document.querySelector('main').addEventListener('click', e => {
   if (d.edit) return openTxSheet(state.txs.find(t => t.id === d.edit));
   if (d.rec) return openRecSheet(state.recs.find(r => r.id === d.rec));
   if (d.goal) return openGoalSheet(state.goals.find(g => g.id === d.goal));
+  if (d.goalAcc) return openGoalAccSheet(state.goals.find(g => g.id === d.goalAcc));
   if (d.contrib) return openContribSheet(state.goals.find(g => g.id === d.contrib), 1);
   if (d.withdraw) return openContribSheet(state.goals.find(g => g.id === d.withdraw), -1);
   if (d.goto) { if (d.goto === 'rec') { txMode = 'rec'; return setTab('tx'); } return setTab(d.goto); }
