@@ -1182,6 +1182,56 @@ function goalBy(g) {
   return out;
 }
 const goalLoose = g => cents(goalOwn(g) - Object.values(goalBy(g)).reduce((s, v) => s + v, 0));   // aún sin cuenta indicada
+// Quita `v` de lo propio: primero de la cuenta indicada, luego de lo que no tiene cuenta y al final
+// del resto de cuentas. Devuelve cuánto salió de cada parte y lo que no se pudo cubrir.
+function takeOwn(by, loose, v, acc, others = true) {
+  const out = { l: 0, left: v };
+  const from = a => { const n = Math.min(out.left, by[a] || 0); by[a] = cents((by[a] || 0) - n); out.left = cents(out.left - n); };
+  if (acc) from(acc);
+  out.l = cents(Math.min(out.left, loose)); out.left = cents(out.left - out.l);
+  if (others) Object.keys(by).sort((x, y) => by[y] - by[x]).forEach(from);
+  return out;
+}
+const setGoal = (g, saved, extra, by) => {
+  g.saved = cents(Math.max(0, saved));
+  g.extra = cents(Math.min(Math.max(0, extra), g.saved));
+  g.by = Object.fromEntries(Object.entries(by).filter(([, x]) => x > 0));
+};
+const goalPick = () => accAll().length > 1 && state.goalsInAvail;   // ¿hay que indicar la cuenta?
+// Registra un movimiento { date, amount, extra?, acc? } en la meta y en su historial.
+// En los retiros anota cuánto salió de lo extra (x) y de lo que no tenía cuenta (l), para poder deshacerlo.
+function goalPut(g, e, at) {
+  const v = Math.abs(e.amount), by = goalBy(g), ex = goalExtra(g), h = { date: e.date, amount: e.amount };
+  if (e.extra) h.extra = true; else if (e.acc) h.acc = e.acc;
+  if (e.amount > 0) {
+    if (!h.extra && h.acc) by[h.acc] = cents((by[h.acc] || 0) + v);
+    setGoal(g, g.saved + v, ex + (h.extra ? v : 0), by);
+  } else {
+    const t = takeOwn(by, goalLoose(g), v, h.acc, !goalPick());
+    if (t.left > ex) return false;
+    h.x = t.left; h.l = t.l;
+    setGoal(g, g.saved - v, ex - t.left, by);
+  }
+  g.history = g.history || [];
+  g.history.splice(at ?? g.history.length, 0, h);
+  return true;
+}
+// Deshace un movimiento del historial. false si ese dinero ya se retiró (hay que quitar antes el retiro).
+function goalDrop(g, i) {
+  const h = g.history[i], v = Math.abs(h.amount), by = goalBy(g), ex = goalExtra(g), acc = isAcc(h.acc) ? h.acc : null;
+  if (h.amount > 0) {
+    if (h.extra ? ex < v : goalOwn(g) < v) return false;
+    if (!h.extra) takeOwn(by, goalLoose(g), v, acc);
+    setGoal(g, g.saved - v, ex - (h.extra ? v : 0), by);
+  } else {
+    // Retiros antiguos sin `x`: lo extra que falta respecto a lo aportado como extra salió en un retiro
+    const x = h.x ?? Math.min(v, Math.max(0, cents(g.history.reduce((s, y) => s + (y.amount > 0 ? (y.extra ? y.amount : 0) : -(y.x || 0)), 0) - ex)));
+    if (acc) by[acc] = cents((by[acc] || 0) + v - x - (h.l || 0));
+    setGoal(g, g.saved + v, ex + x, by);
+  }
+  g.history.splice(i, 1);
+  return true;
+}
 const goalsIn = acc => state.goalsInAvail ? cents(state.goals.reduce((s, g) => s + (goalBy(g)[acc] || 0), 0)) : 0;
 const goalsLoose = () => state.goalsInAvail ? cents(state.goals.reduce((s, g) => s + goalLoose(g), 0)) : 0;
 // Una cuenta sin saldo inicial no suma al total, así que lo apartado o ahorrado en ella tampoco se resta
@@ -1922,7 +1972,7 @@ function goalBar(g) {
     <div><div class="top"><b>${esc(g.name)}</b><span class="num">${Math.floor(pct)}%</span></div>
     <div class="track"><div class="fill goal" style="width:${pct}%"></div></div></div>
     <div class="meta"><span class="num">${esc(money(g.saved))} de ${esc(money(g.target))}</span><span>${note}</span></div>
-    ${goalExtra(g) ? `<div class="meta" style="margin-top:2px"><span>✨ ${esc(money(goalExtra(g)))} son extra · no se restan de tu disponible</span></div>` : ''}
+    ${goalExtra(g) ? `<div class="meta" style="margin-top:2px"><span style="white-space:normal;min-width:0">✨ ${esc(money(goalExtra(g)))} son extra · no se restan de tu disponible</span></div>` : ''}
   </div>`;
 }
 // En qué cuentas está el dinero de la meta (solo si hay varias cuentas)
@@ -1949,7 +1999,8 @@ function renderGoals() {
         <button class="btn primary" style="flex:1;min-height:42px" data-contrib="${g.id}">+ Aportar</button>
         <button class="btn" style="flex:1;min-height:42px" data-withdraw="${g.id}">− Retirar</button>
         <button class="btn" style="min-height:42px" data-goal="${g.id}" aria-label="Editar meta">✎</button>
-      </div></div>`).join('');
+      </div>
+      ${(g.history || []).length ? `<button class="link" data-goal-hist="${esc(g.id)}" style="display:block;width:100%;text-align:center;font-size:15px;margin-top:8px">Ver o corregir aportes ›</button>` : ''}</div>`).join('');
   }
   $('v-goals').innerHTML = h;
   const fg = $('first-goal'); if (fg) fg.onclick = () => openGoalSheet();
@@ -2842,27 +2893,46 @@ function openGoalSheet(goal) {
     };
   });
 }
-function openContribSheet(goal, sign) {
-  const pick = accAll().length > 1 && state.goalsInAvail;
+/* Con `old` (un movimiento del historial) la hoja sirve para corregirlo o eliminarlo */
+function openContribSheet(goal, sign, old) {
+  const pick = goalPick(), key = old && JSON.stringify(old), what = sign > 0 ? 'aporte' : 'retiro';
   const by0 = goalBy(goal), top = Object.keys(by0).sort((x, y) => by0[y] - by0[x])[0];
-  let acc = top || defaultAcc();
+  let acc = old && isAcc(old.acc) ? old.acc : top || defaultAcc();
   openSheet(`
-    <div class="sheet-head"><button class="link" data-close>Cancelar</button><h3>${sign > 0 ? 'Aportar a' : 'Retirar de'} ${esc(goal.emoji)} ${esc(goal.name)}</h3><span style="width:70px"></span></div>
-    ${amountField('')}
-    <p class="hint" style="text-align:center">Llevas ${esc(money(goal.saved))} de ${esc(money(goal.target))}</p>
-    ${sign > 0 ? `<label class="switch-row"><span>✨ Dinero extra<small>Rendimientos, intereses o un regalo que no salió de tu disponible. Suma a la meta sin restarse de lo que puedes gastar.</small></span><input type="checkbox" class="switch" id="c-extra"></label>` : ''}
+    <div class="sheet-head"><button class="link" data-close>Cancelar</button><h3>${old ? `Corregir ${what}` : `${sign > 0 ? 'Aportar a' : 'Retirar de'} ${esc(goal.emoji)} ${esc(goal.name)}`}</h3><span style="width:70px"></span></div>
+    ${amountField(old ? Math.abs(old.amount) : '')}
+    <p class="hint" style="text-align:center">${old ? `${esc(goal.emoji)} ${esc(goal.name)} · ${esc(shortDate(old.date))}<br>` : ''}Llevas ${esc(money(goal.saved))} de ${esc(money(goal.target))}</p>
+    ${sign > 0 ? `<label class="switch-row"><span>✨ Dinero extra<small>Rendimientos, intereses o un regalo que no salió de tu disponible. Suma a la meta sin restarse de lo que puedes gastar.</small></span><input type="checkbox" class="switch" id="c-extra" ${old && old.extra ? 'checked' : ''}></label>` : ''}
     ${pick ? `<div id="c-acc-box"><div class="field" style="margin-bottom:6px"><label>${sign > 0 ? '¿En qué cuenta está ese dinero?' : '¿De qué cuenta lo retiras?'}</label>${accPicker('c-acc', acc)}</div><p class="hint" id="c-info"></p></div>` : ''}
-    <button class="btn primary block" id="c-save">${sign > 0 ? 'Aportar' : 'Retirar'}</button>
+    <button class="btn primary block" id="c-save">${old ? 'Guardar' : sign > 0 ? 'Aportar' : 'Retirar'}</button>
+    ${old ? `<button class="btn danger block" id="c-del">Eliminar este ${what}</button>` : ''}
   `, sh => {
     const amt = wireAmount(sh), xBox = sh.querySelector('#c-extra');
     const live = () => state.goals.find(x => x.id === goal.id);
+    const idx = g => (g.history || []).findIndex(h => JSON.stringify(h) === key);
+    // La meta como estaba sin el retiro que se corrige: ese dinero se puede volver a retirar
+    const base = () => { const g = structuredClone(live()); if (old && sign < 0 && idx(g) >= 0) goalDrop(g, idx(g)); return g; };
+    // Aplica el cambio sobre una copia: si algo no cuadra, la meta queda intacta. Se puede deshacer.
+    const commit = (change, msg) => {
+      const cur = live(), g = cur && structuredClone(cur), before = cur && structuredClone(cur);
+      if (!g || (old && idx(g) < 0)) { closeSheet(); render(); return toast('Ese movimiento cambió. Ábrelo de nuevo.'); }
+      if (!change(g)) return toast(sign > 0 ? 'Ya retiraste parte de ese dinero: elimina antes el retiro' : `Solo hay ${money(pick ? canTake(base()) : base().saved)}`);
+      Object.assign(cur, g);
+      save(); closeSheet(); render();
+      toast(!old && g.saved >= g.target ? '🎉 ¡Meta cumplida!' : msg, () => {
+        const now = live(); if (!now) return;
+        Object.assign(now, { saved: before.saved, extra: before.extra, by: before.by, history: before.history });
+        save(); render();
+      });
+    };
     // Lo que se puede retirar por una cuenta: lo suyo, lo que no tiene cuenta indicada y lo extra
     const canTake = g => cents((goalBy(g)[acc] || 0) + goalLoose(g) + goalExtra(g));
     const info = () => {
       if (!pick) return;
       sh.querySelector('#c-acc-box').hidden = !!(xBox && xBox.checked);   // lo extra no sale de ninguna cuenta
-      const v = parseAmount(amt.value) || 0, g = live(), bal = balanceAt(today(), acc), name = accOf(acc).name;
-      const free = bal === null ? null : cents(bal - reservedIn(acc) - goalsIn(acc) - (sign > 0 ? v : 0));
+      const v = parseAmount(amt.value) || 0, g = base(), bal = balanceAt(today(), acc), name = accOf(acc).name;
+      const prev = old && sign > 0 && !old.extra && old.acc === acc ? old.amount : 0;   // lo que ya contaba este aporte
+      const free = bal === null ? null : cents(bal - reservedIn(acc) - goalsIn(acc) + prev - (sign > 0 ? v : 0));
       const el = sh.querySelector('#c-info');
       el.textContent = sign < 0 ? `Por ${name} puedes retirar hasta ${money(canTake(g))} de esta meta.`
         : free === null ? `${name} no tiene saldo inicial: ponlo para que tus cuentas cuadren.`
@@ -2879,28 +2949,40 @@ function openContribSheet(goal, sign) {
     };
     info();
     setTimeout(() => amt.focus(), 50);
+    const del = sh.querySelector('#c-del');
+    if (del) del.onclick = () => commit(g => goalDrop(g, idx(g)), sign > 0 ? 'Aporte eliminado' : 'Retiro eliminado');
     sh.querySelector('#c-save').onclick = () => {
       let v = parseAmount(amt.value);
       if (!(v > 0)) return toast('Escribe un monto');
-      const g = live(), extra = sign > 0 && xBox.checked;
+      v = cents(v);
+      const g = base(), extra = sign > 0 && xBox.checked;
       if (sign < 0 && pick && v > canTake(g)) return toast(`Por ${accOf(acc).name} solo hay ${money(canTake(g))}`);
       if (sign < 0) v = Math.min(v, g.saved);
-      const ex = goalExtra(g), by = goalBy(g), loose = goalLoose(g);
-      if (sign > 0 && !extra && state.goalsInAvail) by[acc] = cents((by[acc] || 0) + v);
-      // Al retirar: primero lo de esa cuenta, luego lo que no tenía cuenta y por último lo extra
-      let exLeft = ex;
-      if (sign < 0) {
-        const own = Math.min(v, by[acc] || 0);
-        by[acc] = cents((by[acc] || 0) - own);
-        if (pick) exLeft = cents(ex - Math.max(0, v - own - loose));
-      }
-      g.saved = cents(Math.max(0, g.saved + sign * v));
-      g.extra = extra ? cents(ex + v) : Math.min(exLeft, g.saved);
-      g.by = Object.fromEntries(Object.entries(by).filter(([, x]) => x > 0));
-      (g.history = g.history || []).push({ date: today(), amount: sign * v, ...(extra ? { extra: true } : pick ? { acc } : {}) });
-      save(); closeSheet(); render();
-      toast(g.saved >= g.target ? '🎉 ¡Meta cumplida!' : extra ? 'Extra registrado · tu disponible no cambia' : sign > 0 ? 'Aporte registrado' : 'Retiro registrado');
+      if (!v) return toast('No hay dinero para retirar');
+      const e = { date: old ? old.date : today(), amount: sign * v, extra, acc: state.goalsInAvail ? acc : null };
+      commit(g => {
+        if (!old) return goalPut(g, e);
+        // Siempre se suma antes de restar, para no quedarse corto a mitad del cambio
+        const i = idx(g);
+        return sign > 0 ? goalPut(g, e, i + 1) && goalDrop(g, i) : goalDrop(g, i) && goalPut(g, e, i);
+      }, old ? (sign > 0 ? 'Aporte corregido' : 'Retiro corregido') : extra ? 'Extra registrado' : sign > 0 ? 'Aporte registrado' : 'Retiro registrado');
     };
+  });
+}
+
+/* Historial de una meta: toca un movimiento para corregirlo o eliminarlo */
+function openGoalHistSheet(goal) {
+  const list = (goal.history || []).map((h, i) => ({ h, i })).sort((x, y) => y.h.date.localeCompare(x.h.date) || y.i - x.i);
+  openSheet(`
+    <div class="sheet-head"><button class="link" data-close>Cerrar</button><h3>Aportes y retiros</h3><span style="width:70px"></span></div>
+    <p class="hint" style="margin:0 4px 12px">${esc(goal.emoji)} <b>${esc(goal.name)}</b>: llevas ${esc(money(goal.saved))}. Toca uno para cambiar el monto o eliminarlo.</p>
+    ${list.map(({ h, i }) => `<button type="button" class="opening-row" data-h="${i}" style="margin-bottom:8px">
+      <span class="e">${h.amount < 0 ? '↩️' : h.extra ? '✨' : esc(goal.emoji)}</span>
+      <span class="m"><b>${h.amount < 0 ? 'Retiro' : h.extra ? 'Dinero extra' : 'Aporte'}</b><span>${esc(shortDate(h.date))}${h.date.slice(0, 4) !== today().slice(0, 4) ? ' ' + h.date.slice(0, 4) : ''}${isAcc(h.acc) && accAll().length > 1 ? ` · ${accOf(h.acc).emoji} ${esc(accOf(h.acc).name)}` : ''}</span></span>
+      <b class="num">${h.amount < 0 ? '−' : '+'}${esc(money(Math.abs(h.amount)))}</b><span class="go">›</span>
+    </button>`).join('')}
+  `, sh => {
+    sh.querySelectorAll('[data-h]').forEach(b => b.onclick = () => { const h = goal.history[+b.dataset.h]; openContribSheet(goal, h.amount < 0 ? -1 : 1, h); });
   });
 }
 
@@ -3527,7 +3609,7 @@ $('tx-acc').onclick = e => { const b = e.target.closest('[data-a]'); if (b) { tx
 $('search').addEventListener('input', () => renderTx());
 
 document.querySelector('main').addEventListener('click', e => {
-  const el = e.target.closest('[data-edit],[data-rec],[data-delrec],[data-newrec],[data-goal],[data-goal-acc],[data-contrib],[data-withdraw],[data-goto],[data-delcat],[data-month],[data-customize],[data-opening],[data-xfer],[data-pay],[data-acc-edit],[data-reserve],button[id]');
+  const el = e.target.closest('[data-edit],[data-rec],[data-delrec],[data-newrec],[data-goal],[data-goal-acc],[data-goal-hist],[data-contrib],[data-withdraw],[data-goto],[data-delcat],[data-month],[data-customize],[data-opening],[data-xfer],[data-pay],[data-acc-edit],[data-reserve],button[id]');
   if (!el) return;
   const d = el.dataset;
   if (d.accEdit) return openAccountSheet(d.accEdit === 'new' ? null : accOf(d.accEdit));
@@ -3551,6 +3633,7 @@ document.querySelector('main').addEventListener('click', e => {
   if (d.rec) return openRecSheet(state.recs.find(r => r.id === d.rec));
   if (d.goal) return openGoalSheet(state.goals.find(g => g.id === d.goal));
   if (d.goalAcc) return openGoalAccSheet(state.goals.find(g => g.id === d.goalAcc));
+  if (d.goalHist) return openGoalHistSheet(state.goals.find(g => g.id === d.goalHist));
   if (d.contrib) return openContribSheet(state.goals.find(g => g.id === d.contrib), 1);
   if (d.withdraw) return openContribSheet(state.goals.find(g => g.id === d.withdraw), -1);
   if (d.goto) { if (d.goto === 'rec') { txMode = 'rec'; return setTab('tx'); } return setTab(d.goto); }
